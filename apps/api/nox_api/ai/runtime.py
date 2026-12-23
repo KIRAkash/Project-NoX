@@ -157,25 +157,27 @@ async def run(agent, message: str, *, state: dict | None = None, user_id: str = 
         state_delta = None
 
     result = AgentResult()
-    async for event in _runner(agent, service).run_async(user_id=user_id, session_id=sid, new_message=_message(message, parts),
-                                                          state_delta=state_delta):
-        _account(event)
-        for call in event.get_function_calls() or []:
-            result.tool_calls.append({"name": call.name, "args": dict(call.args or {})})
-        if event.is_final_response() and event.content and event.content.parts:
-            text = "".join(p.text or "" for p in event.content.parts if not getattr(p, "thought", False))
-            if text:
-                result.text = text
-        if event.output is not None:
-            result.output = event.output
+    try:
+        async for event in _runner(agent, service).run_async(user_id=user_id, session_id=sid, new_message=_message(message, parts),
+                                                              state_delta=state_delta):
+            _account(event)
+            for call in event.get_function_calls() or []:
+                result.tool_calls.append({"name": call.name, "args": dict(call.args or {})})
+            if event.is_final_response() and event.content and event.content.parts:
+                text = "".join(p.text or "" for p in event.content.parts if not getattr(p, "thought", False))
+                if text:
+                    result.text = text
+            if event.output is not None:
+                result.output = event.output
 
-    session = await service.get_session(app_name=APP_NAME, user_id=user_id, session_id=sid)
-    result.state = dict(session.state) if session else {}
-    output_key = getattr(agent, "output_key", None)
-    if output_key and output_key in result.state:
-        result.output = result.state[output_key]
-    if not session_id:  # one-shot: don't keep it around
-        await service.delete_session(app_name=APP_NAME, user_id=user_id, session_id=sid)
+        session = await service.get_session(app_name=APP_NAME, user_id=user_id, session_id=sid)
+        result.state = dict(session.state) if session else {}
+        output_key = getattr(agent, "output_key", None)
+        if output_key and output_key in result.state:
+            result.output = result.state[output_key]
+    finally:
+        if not session_id:  # one-shot: don't keep it around
+            await service.delete_session(app_name=APP_NAME, user_id=user_id, session_id=sid)
     return result
 
 
@@ -192,40 +194,47 @@ async def stream(agent, message: str, *, state: dict | None = None, user_id: str
     from google.adk.agents import RunConfig
     from google.adk.agents.run_config import StreamingMode
 
-    service = sessions or await persistent_sessions()
+    service = sessions or (await persistent_sessions() if session_id else ephemeral_sessions())
     sid = session_id or uuid.uuid4().hex
-    await ensure_session(service, user_id, sid, state)
-    state = state if session_id else None  # a fresh session already starts with it
+    if session_id:
+        await ensure_session(service, user_id, sid, state)
+        state_delta = state
+    else:
+        await service.create_session(app_name=APP_NAME, user_id=user_id, session_id=sid, state=state or {})
+        state_delta = None
 
     answer = ""      # everything shown to the user, across model turns
     turn = ""        # text streamed in the current model turn
-    async for event in _runner(agent, service, cache=context_cache_on() if cache is None else cache).run_async(
-        user_id=user_id, session_id=sid, new_message=_message(message, parts), state_delta=state,
-        run_config=RunConfig(streaming_mode=StreamingMode.SSE),
-    ):
-        _account(event)
-        parts = event.content.parts if event.content and event.content.parts else []
-        if event.partial:
-            for p in parts:
-                if p.text and not getattr(p, "thought", False):
-                    turn += p.text
-                    answer += p.text
-                    yield {"type": "delta", "text": p.text}
-            continue
-        # A complete event closes the turn: send whatever of its text wasn't streamed (non-streaming models).
-        text = "".join(p.text for p in parts if p.text and not getattr(p, "thought", False))
-        if text and text.startswith(turn) and len(text) > len(turn):
-            rest = text[len(turn):]
-            answer += rest
-            yield {"type": "delta", "text": rest}
-        turn = ""
-        for p in parts:
-            if p.function_call and p.function_call.name != "set_model_response":
-                yield {"type": "step", "tool": p.function_call.name, "args": dict(p.function_call.args or {})}
-            elif p.function_response:
-                yield {"type": "tool_result", "tool": p.function_response.name, "result": p.function_response.response}
-    session = await service.get_session(app_name=APP_NAME, user_id=user_id, session_id=sid)
-    final_state = dict(session.state) if session else {}
-    if not session_id:  # one-shot: don't keep it around
-        await service.delete_session(app_name=APP_NAME, user_id=user_id, session_id=sid)
+    final_state: dict = {}
+    try:
+        async for event in _runner(agent, service, cache=context_cache_on() if cache is None else cache).run_async(
+            user_id=user_id, session_id=sid, new_message=_message(message, parts), state_delta=state_delta,
+            run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+        ):
+            _account(event)
+            event_parts = event.content.parts if event.content and event.content.parts else []
+            if event.partial:
+                for p in event_parts:
+                    if p.text and not getattr(p, "thought", False):
+                        turn += p.text
+                        answer += p.text
+                        yield {"type": "delta", "text": p.text}
+                continue
+            # A complete event closes the turn: send whatever of its text wasn't streamed (non-streaming models).
+            text = "".join(p.text for p in event_parts if p.text and not getattr(p, "thought", False))
+            if text and text.startswith(turn) and len(text) > len(turn):
+                rest = text[len(turn):]
+                answer += rest
+                yield {"type": "delta", "text": rest}
+            turn = ""
+            for p in event_parts:
+                if p.function_call and p.function_call.name != "set_model_response":
+                    yield {"type": "step", "tool": p.function_call.name, "args": dict(p.function_call.args or {})}
+                elif p.function_response:
+                    yield {"type": "tool_result", "tool": p.function_response.name, "result": p.function_response.response}
+        session = await service.get_session(app_name=APP_NAME, user_id=user_id, session_id=sid)
+        final_state = dict(session.state) if session else {}
+    finally:
+        if not session_id:  # one-shot: don't keep it around
+            await service.delete_session(app_name=APP_NAME, user_id=user_id, session_id=sid)
     yield {"type": "done", "text": answer, "session_id": sid, "state": final_state}

@@ -71,8 +71,8 @@ async def _rate_limited(key: str) -> bool:
 class _Call:
     """One tool call: the caller's actor and knowledge-tool state, resolved from the request headers."""
 
-    def __init__(self, tool: str, ctx: Context | None, app: str = ""):
-        self.tool, self.ctx, self.app = tool, ctx, app
+    def __init__(self, tool: str, ctx: Context | None, app: str = "", org: str = ""):
+        self.tool, self.ctx, self.app, self.org = tool, ctx, app, org
 
     async def __aenter__(self):
         from ..core.auth import hash_api_token
@@ -88,7 +88,12 @@ class _Call:
         if await _rate_limited(hash_api_token(token)[:24]):
             await self.db.close()
             raise ToolError(f"Rate limit: {settings.NOX_MCP_RATE_LIMIT} NoX tool calls per minute. Try again shortly.")
-        self.state = await tool_state(self.db, self.actor, self.app)
+        org_filter = (self.org or headers.get("x-nox-org") or "").strip() or None
+        try:
+            self.state = await tool_state(self.db, self.actor, self.app, org=org_filter)
+        except ScopeError as e:
+            await self.db.close()
+            raise ToolError(str(e)) from e
         self.scoped = ScopedContext(state=self.state)
         logger.info(json.dumps({"event": "nox.mcp.call", "user": str(self.actor.user.id), "role": self.actor.role.value,
                                 "tool": self.tool}))
@@ -98,8 +103,8 @@ class _Call:
         await self.db.close()
 
 
-async def _knowledge(tool: str, ctx: Context | None, fn, home: str = "", **kwargs) -> dict:
-    async with _Call(tool, ctx, home) as call:
+async def _knowledge(tool: str, ctx: Context | None, fn, home: str = "", org: str = "", **kwargs) -> dict:
+    async with _Call(tool, ctx, home, org=org) as call:
         with telemetry.usage_scope(f"mcp:{tool}"):
             return await fn(tool_context=call.scoped, **kwargs)
 
@@ -108,64 +113,69 @@ async def _knowledge(tool: str, ctx: Context | None, fn, home: str = "", **kwarg
 
 
 @server.tool()
-async def search_kb(query: str, ctx: Context, app: str = "", everywhere: bool = False) -> dict[str, Any]:
+async def search_kb(query: str, ctx: Context, app: str = "", everywhere: bool = False, org: str = "") -> dict[str, Any]:
     """Search the knowledge bases you can see, by meaning and by exact identifiers (endpoints, events, classes).
 
     Args:
       query: What to look for, in plain words or identifiers.
       app: Application to search. Required unless you can see only one, or everywhere is true.
       everywhere: Search every application you can see ("who else uses this?").
+      org: Optional organization slug or ID to restrict scope.
     Returns the best matching sections; cite each as [[kb:<ref>]].
     """
-    return await _knowledge("search_kb", ctx, knowledge.search_kb, app, query=query, app=app, everywhere=everywhere)
+    return await _knowledge("search_kb", ctx, knowledge.search_kb, app, org=org, query=query, app=app, everywhere=everywhere)
 
 
 @server.tool()
-async def read_kb_page(ref: str, ctx: Context) -> dict[str, Any]:
+async def read_kb_page(ref: str, ctx: Context, org: str = "") -> dict[str, Any]:
     """Read one knowledge-base page in full.
 
     Args:
       ref: `<app>/<path>` as returned by search_kb (a leading 'kb:' and a trailing '.md' are optional).
+      org: Optional organization slug or ID to restrict scope.
     """
-    return await _knowledge("read_kb_page", ctx, knowledge.read_kb_page, ref=ref)
+    return await _knowledge("read_kb_page", ctx, knowledge.read_kb_page, org=org, ref=ref)
 
 
 @server.tool()
-async def list_pages(ctx: Context, app: str = "") -> dict[str, Any]:
+async def list_pages(ctx: Context, app: str = "", org: str = "") -> dict[str, Any]:
     """List the pages of an application's knowledge base (its table of contents).
 
     Args:
       app: Application name (see list_apps).
+      org: Optional organization slug or ID to restrict scope.
     """
-    return await _knowledge("list_pages", ctx, knowledge.list_pages, app, app=app)
+    return await _knowledge("list_pages", ctx, knowledge.list_pages, app, org=org, app=app)
 
 
 @server.tool()
-async def find_interfaces(ctx: Context, identifier: str = "", app: str = "") -> dict[str, Any]:
+async def find_interfaces(ctx: Context, identifier: str = "", app: str = "", org: str = "") -> dict[str, Any]:
     """Look up interfaces (REST endpoints, events, gRPC services, shared models, SDKs) in the contract map across
     the applications you can see: "who exposes X" and "who consumes X".
 
     Args:
       identifier: Part of an interface name, e.g. 'nte.trades.matched' or '/refund'. Empty lists everything for app.
       app: Restrict to one application's interfaces.
+      org: Optional organization slug or ID to restrict scope.
     """
-    return await _knowledge("find_interfaces", ctx, knowledge.find_interfaces, identifier=identifier, app=app)
+    return await _knowledge("find_interfaces", ctx, knowledge.find_interfaces, org=org, identifier=identifier, app=app)
 
 
 @server.tool()
-async def grep_source(pattern: str, ctx: Context, app: str = "") -> dict[str, Any]:
+async def grep_source(pattern: str, ctx: Context, app: str = "", org: str = "") -> dict[str, Any]:
     """Search an application's source code (as of its last knowledge-base build) for a regex or plain text.
 
     Args:
       pattern: Regular expression or plain text, 3+ characters.
       app: Application name.
+      org: Optional organization slug or ID to restrict scope.
     Returns up to 30 matching lines as path:line: text.
     """
-    return await _knowledge("grep_source", ctx, knowledge.grep_source, app, pattern=pattern, app=app)
+    return await _knowledge("grep_source", ctx, knowledge.grep_source, app, org=org, pattern=pattern, app=app)
 
 
 @server.tool()
-async def read_source_file(path: str, ctx: Context, app: str = "", start_line: int = 1, end_line: int = 0) -> dict[str, Any]:
+async def read_source_file(path: str, ctx: Context, app: str = "", start_line: int = 1, end_line: int = 0, org: str = "") -> dict[str, Any]:
     """Read a source file (or a line range of it) from an application's source snapshot.
 
     Args:
@@ -173,8 +183,9 @@ async def read_source_file(path: str, ctx: Context, app: str = "", start_line: i
       app: Application name.
       start_line: First line to return (1-based).
       end_line: Last line to return; 0 = as much as fits.
+      org: Optional organization slug or ID to restrict scope.
     """
-    return await _knowledge("read_source_file", ctx, knowledge.read_source_file, app, path=path, app=app,
+    return await _knowledge("read_source_file", ctx, knowledge.read_source_file, app, org=org, path=path, app=app,
                             start_line=start_line, end_line=end_line)
 
 
@@ -182,23 +193,33 @@ async def read_source_file(path: str, ctx: Context, app: str = "", start_line: i
 
 
 @server.tool()
-async def list_apps(ctx: Context) -> dict[str, Any]:
-    """The applications you can see: name, knowledge-base status (In the Void … In Orbit), team and a one-line description."""
+async def list_apps(ctx: Context, org: str = "") -> dict[str, Any]:
+    """The applications you can see: name, knowledge-base status (In the Void … In Orbit), team and a one-line description.
+
+    Args:
+      org: Optional organization slug or ID to restrict scope.
+    """
     from sqlalchemy import select
 
     from ..db.models import KnowledgeBase, Org
     from ..services.local_storage import load_checkpoint_json
 
-    async with _Call("list_apps", ctx) as call:
-        ids = list(call.state["apps"].values())
-        rows = (await call.db.execute(select(KnowledgeBase, Org.name).join(Org, Org.id == KnowledgeBase.org_id)
+    async with _Call("list_apps", ctx, org=org) as call:
+        display_by_id = {kb_id: name for name, kb_id in call.state["apps"].items()}
+        ids = list(display_by_id.keys())
+        rows = (await call.db.execute(select(KnowledgeBase, Org.name, Org.slug).join(Org, Org.id == KnowledgeBase.org_id)
                                       .where(KnowledgeBase.id.in_([uuid.UUID(i) for i in ids])))).all() if ids else []
         out = []
-        for kb, team in sorted(rows, key=lambda r: r[0].app_name):
+        for kb, team, slug in sorted(rows, key=lambda r: display_by_id.get(str(r[0].id), r[0].app_name)):
             brief = (load_checkpoint_json(str(kb.id), "compiled_files.json") or {}).get(".nox/brief.md", "")
             line = next((ln.strip() for ln in knowledge_prose(brief).splitlines() if ln.strip() and not ln.startswith("#")), "")
-            out.append({"name": kb.app_name, "status": KB_STATUS.get(kb.status.value, kb.status.value), "team": team,
-                        "description": line[:200]})
+            out.append({
+                "name": display_by_id.get(str(kb.id), kb.app_name),
+                "org": slug,
+                "status": KB_STATUS.get(kb.status.value, kb.status.value),
+                "team": team,
+                "description": line[:200],
+            })
         return {"apps": out}
 
 
@@ -240,23 +261,32 @@ async def list_my_missions(ctx: Context) -> dict[str, Any]:
 
 
 @server.tool()
-async def ask_nox(question: str, ctx: Context, app: str = "") -> dict[str, Any]:
+async def ask_nox(question: str, ctx: Context, app: str = "", org: str = "") -> dict[str, Any]:
     """Ask NoX a question about your applications. NoX looks things up in the knowledge bases, the contract map and
     the source snapshot, then answers with [[kb:<ref>]] citations.
 
     Args:
       question: The question, in plain words.
       app: The application it's about (optional when the question names it or spans several).
+      org: Optional organization slug or ID to restrict scope.
     """
     from ..ai.agents import ask
 
-    async with _Call("ask_nox", ctx, app) as call:
+    async with _Call("ask_nox", ctx, app, org=org) as call:
         apps = call.state["apps"]
+        ambiguous = call.state.get("ambiguous_apps") or {}
+        if app and app.strip() in ambiguous:
+            opts = ", ".join(ambiguous[app.strip()])
+            return {
+                "error": f"Ambiguous application '{app.strip()}' exists in multiple organizations. "
+                         f"Specify the organization-qualified name: {opts}"
+            }
         home = call.state["home_app"] or (next(iter(apps)) if len(apps) == 1 else "")
         answer, citations, blocked = "", [], False
         async for ev in ask.answer(question, home_app=home or "any of the applications listed", apps=apps,
                                    role=call.actor.role.value, user_id=f"mcp-{call.actor.user.id}",
-                                   session_id=f"mcp-{uuid.uuid4().hex}", where="mcp", tools=ask.PEER_TOOLS):
+                                   session_id=None, where="mcp", tools=ask.PEER_TOOLS,
+                                   ambiguous_apps=ambiguous):
             if ev["type"] == "done":
                 answer = ev["text"]
             elif ev["type"] == "citations":

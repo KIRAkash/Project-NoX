@@ -13,6 +13,15 @@ from ..db.models import Role
 from ..integrations.atlassian import AtlassianConfigError
 from ..integrations.jira import JiraAuthError, JiraClient, JiraError, JiraNotFoundError, adf_to_text
 from ..missions import jira_sync
+from ..services.scope import (
+    ScopeError,
+    allowed_jira_projects_for_org,
+    assert_jira_key_allowed,
+    assert_jira_project_allowed,
+    derive_org_jira_projects,
+    global_jira_allowed_projects,
+    resolve_org_filter,
+)
 from .missions import file_for, load_live_mission, load_mission, mission_apps, mission_json
 
 router = APIRouter(tags=["Jira"])
@@ -21,10 +30,20 @@ KEY_RE = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
 
 
 def allowed_projects() -> list[str]:
-    return [p.strip().upper() for p in settings.JIRA_ALLOWED_PROJECTS.split(",") if p.strip()]
+    return global_jira_allowed_projects()
+
+
+async def _scoped_jira_projects(db: AsyncSession, actor: Actor, org_id: str | None = None) -> list[str]:
+    try:
+        orgs = await resolve_org_filter(db, actor.user, org_id)
+    except ScopeError as e:
+        raise HTTPException(e.status, str(e)) from e
+    return await derive_org_jira_projects(db, orgs)
 
 
 def _jira_http(e: Exception) -> HTTPException:
+    if isinstance(e, ScopeError):
+        return HTTPException(e.status, str(e))
     if isinstance(e, (JiraAuthError, AtlassianConfigError)):
         return HTTPException(502, "Jira rejected NoX's credentials — check the Atlassian token in the connectors page")
     if isinstance(e, JiraNotFoundError):
@@ -33,20 +52,39 @@ def _jira_http(e: Exception) -> HTTPException:
 
 
 @router.get("/api/v1/integrations/jira/config")
-async def jira_config(actor: Actor = Depends(current_actor)):
-    return {"projects": allowed_projects(), "defaultProject": settings.JIRA_DEFAULT_PROJECT, "statusMap": jira_sync.status_map(),
+async def jira_config(
+    org_id: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    actor: Actor = Depends(current_actor),
+):
+    allowed = await _scoped_jira_projects(db, actor, org_id)
+    default_proj = settings.JIRA_DEFAULT_PROJECT.strip().upper()
+    if default_proj not in allowed:
+        default_proj = allowed[0] if allowed else ""
+    return {"projects": allowed, "defaultProject": default_proj, "statusMap": jira_sync.status_map(),
             "baseUrl": settings.ATLASSIAN_BASE_URL}
 
 
 @router.get("/api/v1/integrations/jira/search")
-async def search(q: str = Query(min_length=1, max_length=200), actor: Actor = Depends(current_actor)):
+async def search(
+    q: str = Query(min_length=1, max_length=200),
+    org_id: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    actor: Actor = Depends(current_actor),
+):
     q = q.strip()
-    projects = ", ".join(allowed_projects()) or settings.JIRA_DEFAULT_PROJECT
+    allowed = await _scoped_jira_projects(db, actor, org_id)
+    if not allowed:
+        raise HTTPException(403, "No Jira projects are configured for this organization. Connect a Jira source first.")
     if KEY_RE.match(q.upper()):
-        jql = f"key = {q.upper()}"
+        try:
+            key = assert_jira_key_allowed(q.upper(), allowed)
+        except ScopeError as e:
+            raise HTTPException(e.status, str(e)) from e
+        jql = f"key = {key}"
     else:
         text = q.replace("\\", "").replace('"', "")
-        jql = f'project in ({projects}) AND text ~ "{text}" ORDER BY updated DESC'
+        jql = f'project in ({", ".join(allowed)}) AND text ~ "{text}" ORDER BY updated DESC'
     try:
         async with JiraClient() as jira:
             issues = await jira.search(jql, fields=["summary", "status", "issuetype"], limit=15)
@@ -57,10 +95,20 @@ async def search(q: str = Query(min_length=1, max_length=200), actor: Actor = De
 
 
 @router.get("/api/v1/integrations/jira/issues/{key}")
-async def get_issue(key: str, actor: Actor = Depends(current_actor)):
+async def get_issue(
+    key: str,
+    org_id: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    actor: Actor = Depends(current_actor),
+):
+    allowed = await _scoped_jira_projects(db, actor, org_id)
+    try:
+        key_upper = assert_jira_key_allowed(key, allowed)
+    except ScopeError as e:
+        raise HTTPException(e.status, str(e)) from e
     try:
         async with JiraClient() as jira:
-            issue = await jira.get_issue(key.upper())
+            issue = await jira.get_issue(key_upper)
             f = issue["fields"]
             return {"key": issue["key"], "summary": f.get("summary"), "description": adf_to_text(f.get("description")).strip(),
                     "status": (f.get("status") or {}).get("name"), "type": (f.get("issuetype") or {}).get("name"), "url": jira.browse_url(issue["key"])}
@@ -75,9 +123,14 @@ class LinkBody(BaseModel):
 @router.post("/api/v1/missions/{key}/jira/link")
 async def link(key: str, body: LinkBody, db: AsyncSession = Depends(get_db), actor: Actor = Depends(current_actor)):
     mission = await load_live_mission(db, actor, key)
+    allowed = await allowed_jira_projects_for_org(db, mission.org_id)
     try:
-        await jira_sync.link_issue(db, mission, body.issue_key.upper(), actor)
-    except (JiraError, AtlassianConfigError) as e:
+        issue_key = assert_jira_key_allowed(body.issue_key, allowed)
+    except ScopeError as e:
+        raise HTTPException(e.status, str(e)) from e
+    try:
+        await jira_sync.link_issue(db, mission, issue_key, actor)
+    except (ScopeError, JiraError, AtlassianConfigError) as e:
         raise _jira_http(e) from e
     mission = await load_mission(db, actor, key)
     return mission_json(mission, await mission_apps(db, mission), with_bodies=True)
@@ -91,9 +144,15 @@ class CreateBody(BaseModel):
 @router.post("/api/v1/missions/{key}/jira/create")
 async def create(key: str, body: CreateBody, db: AsyncSession = Depends(get_db), actor: Actor = Depends(current_actor)):
     mission = await load_live_mission(db, actor, key)
-    project = (body.project or settings.JIRA_DEFAULT_PROJECT).upper()
-    if allowed_projects() and project not in allowed_projects():
-        raise HTTPException(400, f"NoX may create tickets in {', '.join(allowed_projects())} only")
+    allowed = await allowed_jira_projects_for_org(db, mission.org_id)
+    if not allowed:
+        raise HTTPException(403, "No Jira projects are configured for this organization. Connect a Jira source first.")
+    default_proj = settings.JIRA_DEFAULT_PROJECT.strip().upper()
+    raw_project = body.project or (default_proj if default_proj in allowed else allowed[0])
+    try:
+        project = assert_jira_project_allowed(raw_project, allowed)
+    except ScopeError as e:
+        raise HTTPException(e.status, str(e)) from e
     try:
         await jira_sync.create_issue(db, mission, project, body.issue_type, actor)
     except (JiraError, AtlassianConfigError) as e:

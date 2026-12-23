@@ -95,7 +95,9 @@ _CITE = re.compile(r"\[\[?kb:([^\]|,\[]+)")  # also catches grouped [[kb:a], [kb
 
 
 async def answer(question: str, *, home_app: str, apps: dict[str, str], role: str, user_id: str,
-                 session_id: str, where: str = "ask", org_id=None, kb_id=None, tools: list | None = None) -> AsyncIterator[dict]:
+                 session_id: str | None = None, where: str = "ask", org_id=None, kb_id=None,
+                 tools: list | None = None, jira_projects: list[str] | None = None,
+                 ambiguous_apps: dict[str, list[str]] | None = None) -> AsyncIterator[dict]:
     """Stream UI events: step, delta, citations, usage, done."""
     from ...services import shield
 
@@ -107,7 +109,12 @@ async def answer(question: str, *, home_app: str, apps: dict[str, str], role: st
         yield {"type": "done", "text": REFUSAL}
         return
     agent = build(home_app, role, [a for a in apps if a != home_app], tools=tools)
-    state = {"apps": apps, "home_app": home_app}
+    state = {
+        "apps": apps,
+        "home_app": home_app,
+        "jira_projects": list(jira_projects or []),
+        "ambiguous_apps": dict(ambiguous_apps or {}),
+    }
     read: list[str] = []
     text = ""
     with telemetry.usage_scope("ask", org_id=org_id, kb_id=kb_id) as usage:

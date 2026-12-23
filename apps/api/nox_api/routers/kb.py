@@ -860,13 +860,33 @@ class AskRequest(BaseModel):
     session_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{8,64}$")
 
 
-async def _ask_scope(db: AsyncSession, kb_id: str, request: Request) -> tuple[KnowledgeBase, dict[str, str]]:
-    kb = await db.get(KnowledgeBase, UUID(kb_id))
+async def _ask_scope(
+    db: AsyncSession, kb_id: str, request: Request
+) -> tuple[KnowledgeBase, str, dict[str, str], dict[str, list[str]], list[str]]:
+    from ..services.scope import build_app_scope, derive_org_jira_projects, org_tree_ids
+
+    kb = (
+        await db.execute(select(KnowledgeBase).options(selectinload(KnowledgeBase.org)).where(KnowledgeBase.id == UUID(kb_id)))
+    ).scalars().first()
     if not kb:
         raise HTTPException(status_code=404, detail="KB not found")
-    apps = {k.app_name: str(k.id) for k in await _visible_kbs(db, request)}
-    apps[kb.app_name] = str(kb.id)
-    return kb, apps
+    visible = await visible_org_ids(db, request.state.user)
+    scoped_orgs = (await org_tree_ids(db, kb.org_id)) & visible
+    kbs = (
+        list(
+            (
+                await db.execute(
+                    select(KnowledgeBase).options(selectinload(KnowledgeBase.org)).where(KnowledgeBase.org_id.in_(scoped_orgs))
+                )
+            ).scalars().all()
+        )
+        if scoped_orgs else [kb]
+    )
+    if all(k.id != kb.id for k in kbs):
+        kbs.append(kb)
+    apps, ambiguous, home_app = build_app_scope(kbs, home_kb_id=kb.id)
+    jira_projects = await derive_org_jira_projects(db, scoped_orgs or {kb.org_id})
+    return kb, home_app or kb.app_name, apps, ambiguous, jira_projects
 
 
 @router.post("/api/v1/kb/{kb_id}/ask")
@@ -874,17 +894,21 @@ async def ask_kb(kb_id: str, body: AskRequest, request: Request, db: AsyncSessio
                  actor: Actor = Depends(kb_access(Cap.SEE_ATLAS))):
     """Ask about an application. Streams SSE: `step` (a lookup the agent makes), `delta` (answer text),
     `citations`, `usage`, `done` — or `error`."""
-    import uuid as _uuid
-
     from ..ai.agents import ask
+    from ..services.scope import scope_fingerprint
 
-    kb, apps = await _ask_scope(db, kb_id, request)
-    session_id = f"ask-{kb.id.hex[:12]}-{body.session_id or _uuid.uuid4().hex}"
+    kb, home_app, apps, ambiguous, jira_projects = await _ask_scope(db, kb_id, request)
+    if body.session_id:
+        fp = scope_fingerprint(role=actor.role.value, apps=apps, jira_projects=jira_projects)
+        session_id: str | None = f"ask-{kb.id.hex[:12]}-{body.session_id}-{fp}"
+    else:
+        session_id = None  # one-shot: runs in ephemeral memory and cleans up on completion
 
     async def events():
         try:
-            async for ev in ask.answer(body.question, home_app=kb.app_name, apps=apps, role=actor.role.value,
-                                       user_id=str(actor.user.id), session_id=session_id, org_id=kb.org_id, kb_id=kb.id):
+            async for ev in ask.answer(body.question, home_app=home_app, apps=apps, role=actor.role.value,
+                                       user_id=str(actor.user.id), session_id=session_id, org_id=kb.org_id, kb_id=kb.id,
+                                       jira_projects=jira_projects, ambiguous_apps=ambiguous):
                 if await request.is_disconnected():
                     break
                 yield {"event": ev["type"], "data": json.dumps(ev, default=str)}
@@ -943,14 +967,14 @@ async def chat_with_kb(kb_id: str, request: Request, db: AsyncSession = Depends(
     prompt = (body.get("prompt") or "").strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="Missing 'prompt' field")
-    kb, apps = await _ask_scope(db, kb_id, request)
-    import uuid as _uuid
+    kb, home_app, apps, ambiguous, jira_projects = await _ask_scope(db, kb_id, request)
 
     answer, citations = "", []
     try:
-        async for ev in ask.answer(prompt, home_app=kb.app_name, apps=apps, role=actor.role.value,
-                                   user_id=str(actor.user.id), session_id=f"chat-{_uuid.uuid4().hex}",
-                                   org_id=kb.org_id, kb_id=kb.id):
+        async for ev in ask.answer(prompt, home_app=home_app, apps=apps, role=actor.role.value,
+                                   user_id=str(actor.user.id), session_id=None,
+                                   org_id=kb.org_id, kb_id=kb.id,
+                                   jira_projects=jira_projects, ambiguous_apps=ambiguous):
             if ev["type"] == "done":
                 answer = ev["text"]
             elif ev["type"] == "citations":

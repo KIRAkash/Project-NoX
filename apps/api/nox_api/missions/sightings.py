@@ -579,6 +579,9 @@ async def _scan(db: AsyncSession, run: SightingRun, progress: _Run, *, force: bo
         return counts
 
     await progress.enter("scout")
+    from ..services.scope import allowed_jira_projects_for_org
+
+    jira_projects = await allowed_jira_projects_for_org(db, root)
     dismissed = await _dismissed_lines(db, root)
     gate = asyncio.Semaphore(max(1, settings.NOX_MAX_CONCURRENCY))
     found: list[tuple[Role, SightingCandidate]] = []
@@ -588,7 +591,8 @@ async def _scan(db: AsyncSession, run: SightingRun, progress: _Run, *, force: bo
             await progress.step(f"Looking at {sig.name} as the {ROLE_NAME[seat].lower()}")
             try:
                 scouted = await agents.scout(seat, sig.name, apps, digest(sig, seat, dismissed=dismissed.get(seat, []),
-                                             max_candidates=6), focus=list(schedule.focus or []))
+                                             max_candidates=6), focus=list(schedule.focus or []),
+                                             jira_projects=jira_projects)
             except Exception as e:
                 logger.warning(f"sightings scout {sig.name}/{seat.value} failed: {e}")
                 return

@@ -43,8 +43,22 @@ def test_tasks_are_read_from_the_build_spec():
     assert tasks_from(md) == ["Add MAX_ATTEMPTS to config", "Track failures", "Write tests"]
 
 
+async def _setup_jira_app(project: str = "APEX") -> str:
+    import uuid
+
+    from nox_api.db.database import AsyncSessionLocal
+    from nox_api.db.models import KnowledgeBase
+
+    kb_id = await _setup_app()
+    async with AsyncSessionLocal() as db:
+        kb = await db.get(KnowledgeBase, uuid.UUID(kb_id))
+        kb.source_urls = [{"type": "jira", "url": f"{BASE}/jira/projects/{project}"}]
+        await db.commit()
+    return kb_id
+
+
 async def test_link_create_and_stage_sync(db_clean, fake_nox, jira_env):
-    kb = await _setup_app()
+    kb = await _setup_jira_app()
     with respx.mock(assert_all_called=False) as router:
         router.route(host="test").pass_through()
         comments, transitions = _mock_jira(router)
@@ -65,7 +79,7 @@ async def test_link_create_and_stage_sync(db_clean, fake_nox, jira_env):
 
 
 async def test_webhook_ignores_echo_and_applies_outside_changes(db_clean, fake_nox, jira_env):
-    kb = await _setup_app()
+    kb = await _setup_jira_app()
     with respx.mock(assert_all_called=False) as router:
         router.route(host="test").pass_through()
         _mock_jira(router)
@@ -96,7 +110,7 @@ async def test_webhook_ignores_echo_and_applies_outside_changes(db_clean, fake_n
 
 
 async def test_import_links_the_ticket_on_create(db_clean, fake_nox, jira_env):
-    kb = await _setup_app()
+    kb = await _setup_jira_app()
     with respx.mock(assert_all_called=False) as router:
         router.route(host="test").pass_through()
         _mock_jira(router)
@@ -108,7 +122,7 @@ async def test_import_links_the_ticket_on_create(db_clean, fake_nox, jira_env):
 
 
 async def test_bad_credentials_surface_as_502(db_clean, fake_nox, jira_env):
-    kb = await _setup_app()
+    kb = await _setup_jira_app()
     with respx.mock(assert_all_called=False) as router:
         router.route(host="test").pass_through()
         router.post(f"{BASE}/rest/api/3/issue").mock(return_value=httpx.Response(401, json={"errorMessages": ["Unauthorized"]}))
@@ -119,7 +133,7 @@ async def test_bad_credentials_surface_as_502(db_clean, fake_nox, jira_env):
 
 
 async def test_manual_resync_endpoint(db_clean, fake_nox, jira_env):
-    kb = await _setup_app()
+    kb = await _setup_jira_app()
     with respx.mock(assert_all_called=False) as router:
         router.route(host="test").pass_through()
         _mock_jira(router, status="To Do")
@@ -143,7 +157,7 @@ async def test_manual_resync_endpoint(db_clean, fake_nox, jira_env):
 
 
 async def test_resync_no_links_returns_404(db_clean, fake_nox, jira_env):
-    kb = await _setup_app()
+    kb = await _setup_jira_app()
     async with _client("developer") as dev:
         key = (await dev.post("/api/v1/missions", json={"prompt": "Lock accounts after failed logins", "appIds": [kb]})).json()["key"]
         await _wait_drafts(dev, key)
@@ -153,7 +167,7 @@ async def test_resync_no_links_returns_404(db_clean, fake_nox, jira_env):
 
 
 async def test_resync_bad_credentials_returns_502(db_clean, fake_nox, jira_env):
-    kb = await _setup_app()
+    kb = await _setup_jira_app()
     with respx.mock(assert_all_called=False) as router:
         router.route(host="test").pass_through()
         _mock_jira(router)

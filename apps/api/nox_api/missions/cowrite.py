@@ -145,10 +145,14 @@ async def refine_file(mission_id: str, role: Role, instruction: str | None = Non
                     return
             await record(db, mission, "nox.thinking", {"role": role.value, "reason": "refine"})
             try:
+                from ..services.scope import allowed_jira_projects_for_org
+
+                jira_projects = await allowed_jira_projects_for_org(db, mission.org_id)
                 with telemetry.tags(org_id=mission.org_id, mission_id=mission.id):
                     turn = await cowriter.edit_turn(mission, role, current=f.markdown or "", base_version=f.version, upstream=upstream,
                                                     context=context, apps=apps, instruction=instruction or REFINE, evidence=evidence,
-                                                    lessons=memory.render(lessons, role, await memory.app_names(db, mission)))
+                                                    lessons=memory.render(lessons, role, await memory.app_names(db, mission)),
+                                                    jira_projects=jira_projects)
             except Exception as e:
                 logger.exception("refine failed")
                 await record(db, mission, "nox.error", {"role": role.value, "error": str(e)[:200]})
@@ -189,11 +193,15 @@ async def chat(mission_id: str, role: Role, message: str, user_id: uuid.UUID | N
         busy = key in _busy  # a refine is already editing this file: NoX answers but doesn't edit
         _busy.add(key)
         try:
+            from ..services.scope import allowed_jira_projects_for_org
+
+            jira_projects = await allowed_jira_projects_for_org(db, mission.org_id)
             with telemetry.tags(org_id=mission.org_id, mission_id=mission.id):
                 turn = await cowriter.edit_turn(
                     mission, role, current=f.markdown or "", base_version=f.version, upstream=upstream, context=context, apps=apps,
                     instruction=f"Recent chat:\n{convo}\n\nThe author now says: {message}", can_edit=not busy, stream_reply=True,
                     evidence=evidence, lessons=memory.render(lessons, role, await memory.app_names(db, mission)),
+                    jira_projects=jira_projects,
                 )
             reply = turn.reply or ("Done." if turn.edits or turn.questions else "I couldn't find anything to change.")
             reply = _with_questions(reply, turn.questions)

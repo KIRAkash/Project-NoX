@@ -25,6 +25,10 @@ async def start_mission(db: AsyncSession, actor: Actor, *, prompt: str, kbs: lis
                         jira_key: str | None = None, captures: list | None = None, sighting_id: uuid.UUID | None = None) -> Mission:
     """`kbs[0]` is the primary application. Returns the mission once it is committed and drafting has been queued."""
     primary, creator, prompt = kbs[0], actor.role, prompt.strip()
+    if jira_key:
+        from ..services.scope import allowed_jira_projects_for_org, assert_jira_key_allowed
+
+        jira_key = assert_jira_key_allowed(jira_key, await allowed_jira_projects_for_org(db, primary.org_id))
     for attempt in range(3):
         number = ((await db.execute(select(func.max(Mission.number)))).scalar() or 0) + 1
         mission = Mission(

@@ -224,6 +224,14 @@ async def create_mission(body: MissionCreate, db: AsyncSession = Depends(get_db)
     if len(kbs) != len(set(body.app_ids)) or any(k.org_id not in visible for k in kbs):
         raise HTTPException(404, "One of those applications isn't in your orbit")
     primary = next(k for k in kbs if k.id == body.app_ids[0])
+    if body.jira_key:
+        from ..services.scope import ScopeError, allowed_jira_projects_for_org, assert_jira_key_allowed
+
+        allowed_jira = await allowed_jira_projects_for_org(db, primary.org_id)
+        try:
+            assert_jira_key_allowed(body.jira_key, allowed_jira)
+        except ScopeError as e:
+            raise HTTPException(e.status, str(e)) from e
     from ..services import shield
 
     if (await shield.screen_prompt(body.prompt, where="mission_prompt", org_id=primary.org_id)).blocked:
