@@ -83,7 +83,8 @@ class Scouted:
     jira_read: list[str] = field(default_factory=list)
 
 
-async def scout(seat: Role, app: str, apps: dict[str, str], digest: str, *, focus: list[str], max_candidates: int = 6) -> Scouted:
+async def scout(seat: Role, app: str, apps: dict[str, str], digest: str, *, focus: list[str],
+                max_candidates: int = 6, jira_projects: list[str] | None = None) -> Scouted:
     from google.adk.agents import LlmAgent
 
     from ..tools import knowledge
@@ -96,7 +97,7 @@ async def scout(seat: Role, app: str, apps: dict[str, str], digest: str, *, focu
                                         code_rule=CODE_RULE if lens.code_evidence else NO_CODE_RULE),
         output_schema=ScoutReport, output_key="report",
     )
-    result = await runtime.run(agent, digest, state={"apps": apps, "home_app": app})
+    result = await runtime.run(agent, digest, state={"apps": apps, "home_app": app, "jira_projects": list(jira_projects or [])})
     report = structured._parse(ScoutReport, result.output, result.text)
     report.candidates = report.candidates[:max_candidates]
     jira = [str(c["args"].get("key", "")).upper() for c in result.tool_calls if c["name"] == "get_jira_issue"]

@@ -108,12 +108,14 @@ def title_from(markdown: str, fallback: str) -> str:
 
 async def generate_file(mission: Mission, role: Role, upstream: dict[Role, str], context: str,
                         current: str | None = None, instruction: str | None = None, apps: dict[str, str] | None = None,
-                        evidence: list | None = None, origin: str | None = None, lessons: str | None = None) -> str:
+                        evidence: list | None = None, origin: str | None = None, lessons: str | None = None,
+                        jira_projects: list[str] | None = None) -> str:
     """NoX's drafter agent writes the file; it may look facts up in the mission's applications first."""
     from ..ai.agents import cowriter
 
     return await cowriter.draft(mission, role, upstream=upstream, context=context, apps=apps or {},
-                                current=current, instruction=instruction, evidence=evidence, origin=origin, lessons=lessons)
+                                current=current, instruction=instruction, evidence=evidence, origin=origin, lessons=lessons,
+                                jira_projects=jira_projects)
 
 
 async def draft_mission_files(mission_id: str) -> None:
@@ -127,6 +129,9 @@ async def draft_mission_files(mission_id: str) -> None:
         kb_ids = (await db.execute(select(MissionApp.kb_id).where(MissionApp.mission_id == mission.id))).scalars().all()
         context = jira_context(mission) + await kb_context(db, list(kb_ids), mission.prompt)
         apps = await mission_apps(db, list(kb_ids))
+        from ..services.scope import allowed_jira_projects_for_org
+
+        jira_projects = await allowed_jira_projects_for_org(db, mission.org_id)
         from .media import mission_evidence, wait_for_analysis
 
         await wait_for_analysis(db, mission.id)  # a request sent seconds after a screenshot: let NoX finish looking first
@@ -156,7 +161,7 @@ async def draft_mission_files(mission_id: str) -> None:
 
                             origin = origin_brief(sighting, role)
                         md = await generate_file(mission, role, upstream, context, apps=apps, evidence=evidence, origin=origin,
-                                                 lessons=memory.render(lessons, role, names))
+                                                 lessons=memory.render(lessons, role, names), jira_projects=jira_projects)
                 except Exception as e:
                     logger.exception(f"drafting {mission.key}/{role.value} failed")
                     f.status = SpecStatus.empty if role != mission.created_as_role else SpecStatus.draft

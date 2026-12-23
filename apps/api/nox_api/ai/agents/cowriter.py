@@ -83,17 +83,19 @@ class TurnResult:
     tokens: dict = field(default_factory=dict)
 
 
-def _state(mission, role, current: str, upstream: dict, apps: dict[str, str], base_version: int, can_edit: bool) -> dict:
+def _state(mission, role, current: str, upstream: dict, apps: dict[str, str], base_version: int, can_edit: bool,
+           jira_projects: list[str] | None = None) -> dict:
     return {
         "draft": current or "", "role": role.value, "base_version": base_version, "can_edit": can_edit,
         "mission_id": str(mission.id), "files": {r.value: md for r, md in upstream.items()},
-        "apps": apps, "home_app": next(iter(apps), ""), "edit_step": 0, "edits": [], "questions": [],
+        "apps": apps, "home_app": next(iter(apps), ""), "jira_projects": list(jira_projects or []),
+        "edit_step": 0, "edits": [], "questions": [],
     }
 
 
 async def edit_turn(mission, role, *, current: str, base_version: int, upstream: dict, context: str, apps: dict[str, str],
                     instruction: str, can_edit: bool = True, stream_reply: bool = False, evidence: list | None = None,
-                    lessons: str | None = None) -> TurnResult:
+                    lessons: str | None = None, jira_projects: list[str] | None = None) -> TurnResult:
     """One co-writing turn. Returns the draft after NoX's edits and NoX's reply; saving is the caller's job."""
     from ...missions.events import broadcast_transient
 
@@ -101,7 +103,7 @@ async def edit_turn(mission, role, *, current: str, base_version: int, upstream:
                      tools=[*LOOKUP_TOOLS, *EDIT_TOOLS])
     message = build_prompt(mission, role, upstream, context, current=current, instruction=instruction, editing=True, evidence=evidence,
                            lessons=lessons)
-    state = _state(mission, role, current, upstream, apps, base_version, can_edit)
+    state = _state(mission, role, current, upstream, apps, base_version, can_edit, jira_projects=jira_projects)
     home = state["home_app"]
     result = TurnResult(draft=current or "")
     with telemetry.usage_scope(f"cowrite:{role.value}") as usage:
@@ -123,13 +125,13 @@ async def edit_turn(mission, role, *, current: str, base_version: int, upstream:
 
 async def draft(mission, role, *, upstream: dict, context: str, apps: dict[str, str],
                 current: str | None = None, instruction: str | None = None, evidence: list | None = None,
-                origin: str | None = None, lessons: str | None = None) -> str:
+                origin: str | None = None, lessons: str | None = None, jira_projects: list[str] | None = None) -> str:
     """A whole first draft (or a regenerated file), grounded by lookups when the context isn't enough."""
     agent = LlmAgent(name="nox_drafter", model=config.model(config.Tier.DEFAULT), instruction=DRAFTER_SYSTEM,
                      tools=LOOKUP_TOOLS if apps else [])
     message = build_prompt(mission, role, upstream, context, current=current, instruction=instruction, evidence=evidence,
                            origin=origin, lessons=lessons)
-    state = {"apps": apps, "home_app": next(iter(apps), "")}
+    state = {"apps": apps, "home_app": next(iter(apps), ""), "jira_projects": list(jira_projects or [])}
     with telemetry.usage_scope(f"draft:{role.value}"):
         result = await runtime.run(agent, message, state=state, user_id=f"mission-{mission.id}")
     return clean_markdown(result.text)

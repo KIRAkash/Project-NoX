@@ -9,6 +9,7 @@ The model can only choose among those apps; an unknown or foreign app name gets 
 from __future__ import annotations
 
 import re
+import uuid
 
 from google.adk.tools import ToolContext
 from sqlalchemy import or_, select
@@ -26,12 +27,27 @@ def _apps(ctx: ToolContext) -> dict[str, str]:
     return dict(ctx.state.get("apps") or {})
 
 
+def _ambiguous_apps(ctx: ToolContext) -> dict[str, list[str]]:
+    return dict(ctx.state.get("ambiguous_apps") or {})
+
+
+def _ambiguous_error(name: str, options: list[str]) -> dict:
+    opts = ", ".join(options)
+    return {
+        "error": f"Ambiguous application '{name}' exists in multiple organizations. "
+                 f"Specify the organization-qualified name: {opts}"
+    }
+
+
 def _resolve(ctx: ToolContext, app: str | None) -> tuple[str, str] | dict:
     """(app name, kb id) for `app`, defaulting to the conversation's application."""
     apps = _apps(ctx)
+    ambiguous = _ambiguous_apps(ctx)
     name = (app or ctx.state.get("home_app") or "").strip()
     if not name and len(apps) == 1:
         name = next(iter(apps))
+    if name in ambiguous:
+        return _ambiguous_error(name, ambiguous[name])
     if name not in apps:
         return {"error": f"Unknown application '{name}'. Applications you can use: {', '.join(sorted(apps)) or 'none'}"}
     return name, apps[name]
@@ -66,20 +82,24 @@ async def search_kb(query: str, tool_context: ToolContext, app: str = "", everyw
         if isinstance(scoped, dict):
             return scoped
         kb_ids = [scoped[1]]
+    if not kb_ids:
+        return {"results": [], "note": "Nothing in the knowledge base matches."}
+    names = {v: k for k, v in apps.items()}
     async with AsyncSessionLocal() as db:
         hits = await search(db, query, kb_ids, k=6)
     if not hits:  # not indexed yet: keyword ranking over the compiled pages
         from ...missions.context import rank_pages
 
-        names = {v: k for k, v in apps.items()}
         for kb_id in kb_ids:
             files = load_checkpoint_json(str(kb_id), "compiled_files.json") or {}
             for path, content in rank_pages(files, query, k=4):
                 hits.append(Hit(kb_id=str(kb_id), app_name=names[kb_id], path=path, heading="", content=content, score=0.0))
     results = []
     for h in hits[:6]:
-        _note(tool_context, h.ref)
-        results.append({"ref": h.ref, "section": h.heading, "excerpt": re.sub(r"<!--.*?-->", "", h.content, flags=re.S)[:1500]})
+        display_app = names.get(str(h.kb_id), h.app_name)
+        ref = f"{display_app}/{h.path.removesuffix('.md')}"
+        _note(tool_context, ref)
+        results.append({"ref": ref, "section": h.heading, "excerpt": re.sub(r"<!--.*?-->", "", h.content, flags=re.S)[:1500]})
     return {"results": results} if results else {"results": [], "note": "Nothing in the knowledge base matches."}
 
 
@@ -90,18 +110,28 @@ async def read_kb_page(ref: str, tool_context: ToolContext) -> dict:
       ref: The page reference `<app>/<path>` as returned by search_kb (a leading 'kb:' and '.md' are optional).
     """
     ref = ref.removeprefix("[[").removesuffix("]]").removeprefix("kb:").split("|")[0].strip("/ ")
-    app, _, path = ref.partition("/")
+    apps = _apps(tool_context)
+    app, path = "", ""
+    # Match longest scoped app name first so org-qualified names (`org-slug/app/path`) resolve cleanly.
+    for candidate in sorted(apps, key=len, reverse=True):
+        prefix = f"{candidate}/"
+        if ref.startswith(prefix):
+            app, path = candidate, ref[len(prefix):]
+            break
+    if not app:
+        app, _, path = ref.partition("/")
     scoped = _resolve(tool_context, app)
     if isinstance(scoped, dict):
         return scoped
-    files = load_checkpoint_json(str(scoped[1]), "compiled_files.json") or {}
+    resolved_app, kb_id = scoped
+    files = load_checkpoint_json(str(kb_id), "compiled_files.json") or {}
     key = path if path in files else f"{path}.md"
     if key not in files:
         near = [p.removesuffix(".md") for p in files if path.split("/")[-1] in p][:5]
-        return {"error": f"No page '{path}' in {app}.", "did_you_mean": [f"{app}/{p}" for p in near]}
-    _note(tool_context, f"{app}/{key.removesuffix('.md')}")
+        return {"error": f"No page '{path}' in {resolved_app}.", "did_you_mean": [f"{resolved_app}/{p}" for p in near]}
+    _note(tool_context, f"{resolved_app}/{key.removesuffix('.md')}")
     body = re.sub(r"<!--.*?-->", "", files[key], flags=re.S)
-    return {"ref": f"{app}/{key.removesuffix('.md')}", "markdown": body[:MAX_PAGE_CHARS],
+    return {"ref": f"{resolved_app}/{key.removesuffix('.md')}", "markdown": body[:MAX_PAGE_CHARS],
             "truncated": len(body) > MAX_PAGE_CHARS}
 
 
@@ -130,19 +160,32 @@ async def find_interfaces(tool_context: ToolContext, identifier: str = "", app: 
     from ...db.models import OrgInterfaceContract
 
     apps = _apps(tool_context)
-    q = select(OrgInterfaceContract).where(OrgInterfaceContract.kb_id.in_(list(apps.values())))
+    if not apps:
+        return {"interfaces": []}
+    names = {v: k for k, v in apps.items()}
     if app:
-        if app not in apps:
-            return {"error": f"Unknown application '{app}'"}
-        q = q.where(OrgInterfaceContract.app_name == app)
+        scoped = _resolve(tool_context, app)
+        if isinstance(scoped, dict):
+            return scoped
+        q = select(OrgInterfaceContract).where(OrgInterfaceContract.kb_id == uuid.UUID(scoped[1]))
+    else:
+        q = select(OrgInterfaceContract).where(OrgInterfaceContract.kb_id.in_([uuid.UUID(v) for v in apps.values()]))
     if identifier:
         like = f"%{identifier.strip()}%"
         q = q.where(or_(OrgInterfaceContract.identifier.ilike(like), OrgInterfaceContract.description.ilike(like)))
     async with AsyncSessionLocal() as db:
         rows = (await db.execute(q.limit(40))).scalars().all()
-    return {"interfaces": [{"app": r.app_name, "type": r.interface_type.value, "identifier": r.identifier,
-                            "page": f"{r.app_name}/{r.page_path.removesuffix('.md')}", "description": (r.description or "")[:200]}
-                           for r in rows]}
+    out = []
+    for r in rows:
+        display_app = names.get(str(r.kb_id), r.app_name)
+        out.append({
+            "app": display_app,
+            "type": r.interface_type.value,
+            "identifier": r.identifier,
+            "page": f"{display_app}/{r.page_path.removesuffix('.md')}",
+            "description": (r.description or "")[:200],
+        })
+    return {"interfaces": out}
 
 
 # ── Source code (the snapshot the knowledge base was built from) ────────────
@@ -233,18 +276,23 @@ async def read_source_file(path: str, tool_context: ToolContext, app: str = "", 
 
 # ── Jira ────────────────────────────────────────────────────────────────────
 
-async def get_jira_issue(key: str) -> dict:
+async def get_jira_issue(key: str, tool_context: ToolContext) -> dict:
     """Read a Jira issue: summary, type, status and description. Read-only.
 
     Args:
       key: Issue key, e.g. 'APEX-142'.
     """
-    from ...core.config import settings
     from ...integrations.jira import JiraClient, JiraError, adf_to_text
+    from ...services.scope import global_jira_allowed_projects
 
     key = key.strip().upper()
-    allowed = [p.strip().upper() for p in settings.JIRA_ALLOWED_PROJECTS.split(",") if p.strip()]
-    if not re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", key) or (allowed and key.split("-")[0] not in allowed):
+    allowed = sorted({str(p).strip().upper() for p in (tool_context.state.get("jira_projects") or []) if str(p).strip()})
+    global_allowed = set(global_jira_allowed_projects())
+    if global_allowed:
+        allowed = [p for p in allowed if p in global_allowed]
+    if not allowed:
+        return {"error": "No Jira projects are allowed for this organization."}
+    if not re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", key) or key.split("-")[0] not in allowed:
         return {"error": f"NoX can read issues in {', '.join(allowed)} only."}
     try:
         async with JiraClient() as jira:

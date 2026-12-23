@@ -32,7 +32,7 @@ from ..ai import config, telemetry
 from ..ai.agents import ask
 from ..core.config import settings
 from ..db.database import AsyncSessionLocal
-from ..services.scope import LOGIN_HINT, ScopeError, actor_from_token, tool_state
+from ..services.scope import LOGIN_HINT, ScopeError, actor_from_token, scope_fingerprint, tool_state
 
 logger = logging.getLogger("nox.a2a")
 
@@ -70,8 +70,10 @@ async def _inject_scope(callback_context) -> types.Content | None:
     if not scope:
         return types.Content(role="model", parts=[types.Part(text=SIGN_IN)])
     callback_context.state["apps"] = scope["apps"]
+    callback_context.state["ambiguous_apps"] = scope.get("ambiguous_apps") or {}
     callback_context.state["home_app"] = ""
     callback_context.state["role"] = scope["role"]
+    callback_context.state["jira_projects"] = scope.get("jira_projects") or []
     callback_context.state["cited"] = []
     verdict = await shield.screen_prompt(_text(callback_context.user_content), where="a2a")
     if verdict.blocked:
@@ -96,7 +98,7 @@ def public_url() -> str:
 
 
 def _executor_factory(runner):
-    """A2A's default executor, with sessions keyed by the NoX user from the token."""
+    """A2A's default executor, with sessions keyed by the NoX user and active scope fingerprint."""
     from google.adk.a2a.converters.request_converter import convert_a2a_request_to_agent_run_request
     from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
     from google.adk.a2a.executor.config import A2aAgentExecutorConfig
@@ -106,6 +108,8 @@ def _executor_factory(runner):
         scope = _scope.get()
         if scope:
             run.user_id = f"nox-{scope['user_id']}"
+            base_sid = run.session_id or "default"
+            run.session_id = f"{base_sid}-{scope['fingerprint']}"
         return run
 
     return A2aAgentExecutor(runner=runner, config=A2aAgentExecutorConfig(request_converter=convert))
@@ -126,11 +130,23 @@ class A2AGate:
         async with AsyncSessionLocal() as db:
             try:
                 actor = await actor_from_token(db, headers.get("authorization"), headers.get("x-nox-role"))
+                state = await tool_state(db, actor, org=headers.get("x-nox-org"))
             except ScopeError as e:
                 return await JSONResponse({"error": str(e), "hint": LOGIN_HINT}, status_code=e.status)(scope, receive, send)
-            state = await tool_state(db, actor)
+        fp = scope_fingerprint(
+            role=actor.role.value,
+            apps=state["apps"],
+            jira_projects=state.get("jira_projects") or [],
+        )
         logger.info(f'{{"event": "nox.a2a.call", "user": "{actor.user.id}", "role": "{actor.role.value}"}}')
-        token = _scope.set({"user_id": str(actor.user.id), "role": actor.role.value, "apps": state["apps"]})
+        token = _scope.set({
+            "user_id": str(actor.user.id),
+            "role": actor.role.value,
+            "apps": state["apps"],
+            "ambiguous_apps": state.get("ambiguous_apps") or {},
+            "jira_projects": state.get("jira_projects") or [],
+            "fingerprint": fp,
+        })
         try:
             with telemetry.tags(where="a2a"):
                 return await self.app(scope, receive, send)

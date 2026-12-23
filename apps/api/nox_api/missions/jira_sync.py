@@ -80,6 +80,9 @@ def spec_summary(mission: Mission) -> str:
 
 
 async def link_issue(db: AsyncSession, mission: Mission, issue_key: str, actor) -> ExternalLink:
+    from ..services.scope import allowed_jira_projects_for_org, assert_jira_key_allowed
+
+    issue_key = assert_jira_key_allowed(issue_key, await allowed_jira_projects_for_org(db, mission.org_id))
     async with JiraClient() as jira:
         issue = await jira.get_issue(issue_key)
         await _remote_link(jira, mission, issue["key"])
